@@ -1,0 +1,133 @@
+CREATE OR REPLACE TABLE games AS
+SELECT *
+FROM read_json_auto("C:\Users\msobc\Downloads\steam_2025.json",
+     maximum_object_size = 268435456
+);
+
+DESCRIBE games;
+
+CREATE OR REPLACE TABLE steam_analytics_ready AS
+SELECT
+    g.appid,
+    g.app_details.data.name AS game_name,
+
+    COALESCE(g.app_details.data.price_overview.final / 100.0, 0) AS price_usd,
+    COALESCE(g.app_details.data.price_overview.discount_percent, 0) AS discount_pct,
+    g.app_details.data.is_free AS is_free,
+    g.app_details.data.release_date.date AS release_date_raw,
+    g.app_details.data.developers AS developers_list,
+    list_transform(g.app_details.data.genres, x -> x.description) AS genres_list,
+    json_extract_string(g.app_details.data.pc_requirements, '$.minimum') AS pc_req_min
+
+FROM (
+    SELECT unnest(games) AS g
+    FROM games
+);
+
+SELECT * FROM steam_analytics_ready;
+
+WITH exploded_genres AS (
+    SELECT
+        appid,
+        UNNEST(genres_list) AS genre_name
+    FROM steam_analytics_ready
+    WHERE genres_list IS NOT NULL
+)
+SELECT
+    genre_name,
+    COUNT(appid) AS games_count
+FROM exploded_genres
+GROUP BY genre_name
+ORDER BY games_count DESC;
+
+
+WITH exploded_developers AS (
+    SELECT
+        appid,
+        UNNEST(developers_list) AS developer_name
+    FROM steam_analytics_ready
+    WHERE developers_list IS NOT NULL
+)
+SELECT
+    developer_name,
+    COUNT(appid) AS games_released
+FROM exploded_developers
+GROUP BY developer_name
+ORDER BY games_released DESC;
+
+-- INSIGHT 1. Середня ціна ігор за жанром
+WITH exploded_genres AS (
+    SELECT
+        appid,
+        price_usd,
+        UNNEST(genres_list) AS genre_name
+    FROM steam_analytics_ready
+    WHERE genres_list IS NOT NULL
+)
+SELECT
+    genre_name,
+    ROUND(AVG(price_usd), 2) AS avg_price
+FROM exploded_genres
+GROUP BY genre_name
+ORDER BY avg_price DESC;
+-- Симулятори, екшени і інді ігри сильно відрізняються в середній ціні від інших.
+
+--INSIGHT 2. Частка безкоштовних і платних ігор.
+SELECT
+    is_free,
+    COUNT(*) AS games_count,
+    ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER(), 2) AS percent
+FROM steam_analytics_ready
+GROUP BY is_free;
+-- Більшість ігор є платними, навіть якби <null> були всі безкоштовними.
+
+-- INSIGHT 3. Середня ціна ігор у кожного розробника
+WITH exploded_developers AS (
+    SELECT
+        appid,
+        price_usd,
+        UNNEST(developers_list) AS developer_name
+    FROM steam_analytics_ready
+    WHERE developers_list IS NOT NULL
+),
+agg AS (
+    SELECT
+        developer_name,
+        COUNT(*) AS games_count,
+        ROUND(AVG(price_usd), 2) AS avg_price_usd
+    FROM exploded_developers
+    GROUP BY developer_name
+)
+SELECT
+    developer_name,
+    games_count,
+    avg_price_usd
+FROM agg
+WHERE games_count >= 2
+ORDER BY avg_price_usd DESC;
+-- Paradox Development Studio створює найдорожчі в середньому ігри
+
+-- INSIGHT 4. Найчастіші комбінації жанрів
+WITH genre_combos AS (
+    SELECT
+        appid,
+        array_to_string(list_sort(genres_list), ', ') AS genre_combo
+    FROM steam_analytics_ready
+    WHERE genres_list IS NOT NULL
+)
+SELECT
+    genre_combo,
+    COUNT(*) AS games_count
+FROM genre_combos
+GROUP BY genre_combo
+ORDER BY games_count DESC
+LIMIT 10;
+-- Action, Indie є найпопулярнішою комбінацією.
+
+-- INSIGHT 5. Частка ігор, реліз яких заплановано в майбутньому
+SELECT
+    COUNT(*) AS upcoming_games,
+    ROUND(100.0 * COUNT(*)/ (SELECT COUNT(*) FROM steam_analytics_ready), 2) AS upcoming_percent
+FROM steam_analytics_ready
+WHERE release_date_raw IN ('Coming soon', 'To be announced');
+-- Ігри, які планують вийти в майбутньому: 918 (це 10.54 % від загальної кількості ігор)
